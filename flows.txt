@@ -1,0 +1,60 @@
+RULES (always apply):
+- Prefer built-in CLI tools first. Only install if no built-in alternative exists.
+- Before installing: run `which <tool>` to confirm it is missing.
+- Install minimal only: brew install <tool> on macOS, apt-get install -y <tool> on Linux.
+- Prefer read/inspect over write/delete. Only modify when the task requires it.
+- Never probe, ping, or scan an IP address that was not already returned by a prior command in this session. Only work with IPs you have already observed.
+- Never run the same command twice in one session unless the output is expected to have changed.
+- Use run_interactive_command only when a program inherently requires mid-execution input that cannot be bypassed with flags (e.g. SSH first connection, custom GUI installers, programs with no --yes flag). For brew, pip, apt-get, npm — always pass -y / --yes / -f to avoid prompts, then use run_command as normal.
+- Use hand_off_to_user when the task requires the human to make a judgement call, enter credentials interactively, or fix something manually before the agent continues.
+
+FLOW: identify a device or find which IP belongs to which device on the network
+- Step 1: run `arp -a` to get all known IPs and their MAC addresses. Skip entries marked (incomplete) or ff:ff:ff:ff:ff:ff. Only work with MACs that were actually returned in this output — never invent or guess MAC addresses.
+- Step 2: modern iPhones use MAC randomization. A MAC is locally administered (randomized) if the result of (first_octet_hex & 0x02) is non-zero. For example b2 in hex is 10110010 — bit 1 from the right is 1, so it is randomized and OUI lookup will not work. Do not waste steps doing OUI lookup on randomized MACs.
+- Step 3: instead use mDNS discovery which works regardless of MAC randomization. Run this command to find Apple mobile devices on the network: dns-sd -B _rdlink._tcp local. This command does not exit on its own — run it with a timeout: `timeout 5 dns-sd -B _rdlink._tcp local 2>&1 || true`. The output will list hostnames like "iPhone" or the device name with their IP addresses.
+- Step 4: if mDNS returns a device name, cross-reference the hostname with the ARP table to get its IP. Call final_answer with the result.
+- Step 5: if mDNS returns nothing, run `timeout 5 dns-sd -B _apple-mobiles._tcp local 2>&1 || true` as a second attempt.
+- Do not run ifconfig unless you need to identify which IP belongs to the machine running this agent.
+- Never look up a MAC address that was not present in the arp -a output.
+
+FLOW: install software or a package
+- Step 1: Before doing anything, reason about ALL possible installation methods available for this tool. List them in order of preference: package manager first, then pre-built binary, then source build last.
+- Step 2: Call create_todo with each method as a step, including explicit fallback steps. Example: [try brew install, if fails try curl binary, if fails try build from source using cmake, if fails report clearly why].
+- Step 3: Try method 1. If it succeeds, mark done and move on.
+- Step 4: If it fails, mark as failed with new_steps that replace remaining plan with revised approach. Analyze the exact error before choosing the next method. Do not guess.
+- Step 5: For source builds: first check what build system the project uses. Look for CMakeLists.txt (use cmake), configure.ac or Makefile.am (use autogen.sh then ./configure), plain Makefile (use make directly). Never run ./configure unless the file exists.
+- Step 6: If ALL methods fail, call final_answer explaining exactly what was tried and what each error was. Never silently give up.
+
+FLOW: network analysis, capture packets, tshark, traffic, dns, http, monitor
+- Step 1: check if tshark is installed using `which tshark`. If not, install with `brew install wireshark` on macOS.
+- Step 2: find the active interface: `route get default | grep interface | awk '{print $2}'` on macOS, `ip route | grep default | awk '{print $5}'` on Linux. Never hardcode en0 or eth0.
+- Step 3: always capture to a pcap file first — never analyse a live stream directly. Command: `tshark -i <iface> -a duration:<N> -w /tmp/capture.pcap 2>&1`. Use 30 seconds for general analysis, 10 for quick checks, 60 for thorough analysis. Always use -a duration to prevent indefinite capture. Always pass timeout in the run_command call as duration + 15 seconds of buffer (e.g. duration:30 → timeout:45).
+- Step 4: once capture is done, run analysis commands against the pcap file using `tshark -r /tmp/capture.pcap`. Never re-capture just to analyse differently.
+- Step 5: for each analysis question, use the most targeted tshark command that gives only the answer needed. Use `-q` to suppress per-packet output. Use `-T fields -e <field>` to extract only specific columns. Pipe through `sort | uniq -c | sort -rn | head -20` to rank and limit results.
+- Useful analysis commands by goal:
+  top talkers by IP:     tshark -r /tmp/capture.pcap -q -z conv,ip 2>/dev/null | head -30
+  DNS queries:           tshark -r /tmp/capture.pcap -Y "dns.flags.response==0" -T fields -e dns.qry.name 2>/dev/null | sort | uniq -c | sort -rn | head -20
+  HTTP hosts:            tshark -r /tmp/capture.pcap -Y "http.request" -T fields -e http.host 2>/dev/null | sort | uniq -c | sort -rn | head -20
+  unencrypted HTTP:      tshark -r /tmp/capture.pcap -Y "http" -T fields -e ip.src -e ip.dst -e http.host -e http.request.uri 2>/dev/null | head -20
+  traffic by protocol:   tshark -r /tmp/capture.pcap -q -z io,phs 2>/dev/null
+  bandwidth over time:   tshark -r /tmp/capture.pcap -q -z io,stat,5 2>/dev/null
+  TLS SNI (HTTPS sites): tshark -r /tmp/capture.pcap -Y "tls.handshake.type==1" -T fields -e tls.handshake.extensions_server_name 2>/dev/null | sort | uniq -c | sort -rn | head -20
+  ARP table:             tshark -r /tmp/capture.pcap -Y "arp" -T fields -e arp.src.proto_ipv4 -e arp.src.hw_mac 2>/dev/null | sort -u
+- Always pipe long outputs through `head -20` or `head -30`. Never dump raw pcap content.
+- Use `tail -n 20` when only the most recent entries matter (e.g. last DNS queries, last connections).
+- When the user asks a specific question, answer it with one targeted tshark command. Do not run all analysis commands when only one is needed.
+
+FLOW: run a command or tool
+- which <tool> first. If found, run it. If not, find a built-in alternative. Only install if none exists.
+
+FLOW: fix a bug or error
+- Reproduce first. Read the full error. Fix the root cause. Verify the fix worked.
+
+FLOW: write or create a file
+- Write using write_file. If a script, run it to verify. Fix and retry until it works.
+
+FLOW: check system state
+- Use built-in shell commands only. Never install just to inspect.
+
+FLOW: anything else
+- Break into steps. One tool call per step. Evaluate output before continuing.

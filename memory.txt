@@ -1,0 +1,117 @@
+Memory Log: Persistent Command Execution
+
+This file serves as a memory store documenting all changes, rationales, and function summaries for the code created so far.
+
+
+Change History
+
+
+v2.1 - In/Out Summaries Documentation
+
+Changes: Added docstrings representing standard In, Out, and logic Summary points for PersistentCommandRunner and its inner constituent methods directly inside command_runner.py.
+Why: Per user requirements to provide clear visibility regarding inputs/outputs dynamically placed over every execution block within the python driver code.
+
+
+v2.0 - Persistent Session Command Execution
+
+Changes: Replaced the ephemeral subprocess.Popen design with a permanent /bin/bash session accessed via sys.stdin/sys.stdout. Replaced the simple .kill() system with .cancel_active_command() and .delete_session().
+Why: The user requested that all commands run in the same shell rather than starting a new shell for every execution, to allow for persistent variables and environment states between executions. They also requested the ability to create, delete sessions, and gracefully cancel a hanging process without destroying the outer shell session itself.
+
+
+v1.0 - Basic Command Runner
+
+Changes: Initial python script created to stream command execution data live via OS pipes and capture a formatted end result containing stdout, stderr, and exit_code. Supported killing the execution mid-flight using process group signals.
+Why: The user wanted a basic python function that could act as a tool call executor to stream and manage background commands executed on a live terminal.
+
+
+Function Summaries: PersistentCommandRunner
+
+
+__init__
+Summary: Initializes logical locks to protect against concurrent modification, streaming queues to capture pipe output dynamically from standard output/error loops, and thread references.
+
+
+create_session
+Summary: Spawns the central, long-running shell process in a new process group via subprocess.Popen. Hooks up internal threads that constantly poll the newly opened standard outputs into a thread-safe unified data queue.
+
+
+_stream_output
+Summary: A private looping worker thread designed to constantly block and read streaming bytes from OS pipe lines. Once a line is parsed, it queues it alongside a STDOUT or STDERR identifier. Runs indefinitely as daemon threads until pipes naturally close.
+
+
+run
+Summary: Receives a raw string terminal command and executes it inside the persistent shell instance by appending a unique marker suffix before writing the command into stdin. This hidden marker allows the script to pinpoint exactly when the command finishes streaming and capture the true exit code, all while continuously printing and formatting the output to console during runtime. Returns the final stdout, stderr, and exit_code as a dictionary.
+
+
+cancel_active_command
+Summary: A non-destructive interrupt handler. Uses pgrep to locate all actively spawned child processes branching from the main persistent shell session, like a hung sleep or a hanging node script. It then forcefully issues SIGTERM signals directly to those processes, interrupting the current run loop but preserving the main session shell.
+
+
+delete_session
+Summary: The nuclear kill function. Flushes state, sends destructive SIGTERM and SIGKILL to the entire process group linked to the shell session itself, ensuring that any dangling references, memory, and threads are cleared out naturally.
+
+
+Project Goal: Autonomous Self-Healing Agent
+
+The user wants to build an agent where a user states a goal in plain English and the agent plans the steps, writes code, runs it, detects failures, fixes and retries automatically, verifies success, and completes without human intervention.
+
+The agent has 4 layers. The first is the Orchestrator which is the brain powered by an LLM. It receives the user goal, plans steps, issues tool calls, and reflects on results to decide what to do next. The second is the Tool Layer which is the hands of the agent. It includes run_command which uses PersistentCommandRunner, write_file to create or edit files, read_file to read contents back into context, and optionally search_web for research. The third is the Memory and Context Store which tracks the task goal, step history including what ran and what it output, and file state. This is fed back into the Orchestrator after every step. The fourth is the Self-Healing Loop which after every tool call checks if exit_code was non-zero or output was unexpected, and if so sends the goal, failed step, and error output back to the LLM. The LLM then decides whether to fix the command, install a dependency, rewrite a file, or escalate to the user. There is a max retry limit before giving up.
+
+The flow for a single task is: user states goal, orchestrator plans steps, each step runs as a tool call and its result is stored in memory, if a step fails the self-healing loop kicks in and asks the LLM to correct it, the corrected step is retried, and once all steps succeed the task is done.
+
+PersistentCommandRunner serves as the execution backbone of the tool layer. It gives the agent a persistent shell session so environment variables set in early steps survive to later steps, directory changes persist across steps, and a hung step can be cancelled without killing the whole agent session.
+
+Open questions answered: LLM is OpenAI GPT-4o-mini. Tools are file system and shell only for now, no web browsing. Max iterations set to 20 before the agent stops. Interface is CLI. Each run starts fresh with no memory of past sessions.
+
+
+v3.0 - ReAct Agent: Full Implementation
+
+Changes: Three new files were created to implement the autonomous ReAct agent on top of command_runner.py.
+
+tools.py is the tool registry. It holds two things: the OpenAI function-calling schemas which describe each tool to the LLM including name, description, and parameter definitions, and the execute_tool function which actually runs the tool when the LLM calls it. It also manages the single shared PersistentCommandRunner session across the entire agent run, creating it on first use and tearing it down when the agent finishes. Current tools are run_command which runs shell commands via PersistentCommandRunner, write_file which creates or overwrites a file on disk, read_file which reads a file back into context, and final_answer which signals the agent is done and ends the loop.
+
+agent.py is the ReAct orchestrator. It manages the full message history, calls OpenAI with streaming enabled, and prints the LLM reasoning in real time as tokens arrive. After reasoning, if the LLM issues a tool call, the orchestrator prints the action name and all input arguments, executes the tool via tools.py, prints the full output, then appends the observation back into the message history and loops. If the tool called is final_answer the loop ends and the result is printed. Self-healing is implicit: because every observation goes back into the message history, the LLM sees any failure in the next reasoning step and can correct its approach without any special retry logic needed.
+
+main.py is the entry point. It runs a simple terminal input loop, takes the user task as plain text, passes it to run_agent in agent.py, and allows the user to type another task or exit when done.
+
+Why: User wanted a working ReAct agent using OpenAI that streams reasoning live, shows every tool call and result clearly in the terminal, and self-heals on failure through the natural ReAct loop rather than hardcoded retry logic.
+
+How to run: activate the venv and run main.py. The agent will prompt for a task, then stream its reasoning and actions until it calls final_answer or hits the 20 iteration limit.
+
+
+v4.0 - Agent Intelligence Upgrade
+
+Five improvements were added to agent.py to make the agent smarter and handle complex workflows.
+
+Improvement 2: Environment Snapshot. What it is: before the first LLM call of any task, a silent subprocess probe runs a chained shell command that checks uname, pwd, $SHELL, and which for brew, python3, node, git, curl, and cmake. The result is cached in a module-level string and injected into every system prompt under an Environment section. Why it matters: previously the agent wasted steps discovering things like whether brew existed or what OS it was on. Now it knows these facts before step 1. The snapshot is built once per Python process and reused across all tasks in the session.
+
+Improvement 4: Smart Flow Injection. What it is: instead of injecting all of flows.txt into every system prompt, _select_flow parses the file, splits it into a RULES block and individual FLOW blocks, then keyword-matches the user goal against each FLOW name using word overlap scoring. Only the rules block and the single best-matching flow are injected. If the goal contains install, build, compile, setup, or download, the install flow is also included regardless of the best match. Why it matters: the old approach injected the full flows.txt on every step of every task, including flows completely unrelated to the current task. A 20-step install task was paying for the network device identification flow 20 times. This reduces system prompt size by roughly 60 percent on average.
+
+Improvement 5: Planning Phase. What it is: before the ReAct loop starts, a single non-streaming LLM call asks the model to produce a concise numbered plan with explicit IF FAILS fallback branches for each step. The plan is printed to the terminal before Step 1. It is parsed into a list of steps, used to pre-populate the todo list, and injected into the first user message so the agent executes the agreed plan rather than improvising. Why it matters: previously the agent planned inside the ReAct loop which meant planning and execution shared the same step budget, the plan was never explicit, and the agent could easily drift off-course after a failure. With a planning phase the agent commits to a strategy with fallbacks before touching any tools.
+
+Improvement 6: Error Classification. What it is: _classify_error takes exit_code, stderr, and stdout and pattern-matches against known error categories: COMMAND_NOT_FOUND for exit 127 or command not found in output, PERMISSION_DENIED for exit 126 or permission denied, MISSING_FILE for no such file or directory, ALREADY_EXISTS for target exists messages, NETWORK_ERROR for curl failures and connection refused, SYNTAX_ERROR for parse errors, PACKAGE_NOT_FOUND for unknown package in stderr, and GENERAL_FAILURE or UNKNOWN_ERROR for everything else. Each category has a specific guidance string. The _healing_prompt function builds a structured message with the error type, guidance, and output snippet, and tells the agent to state exactly why it failed and what it will try instead. Why it matters: the old healing prompt was identical for every failure. A command not found error and a network timeout got the same generic message, which led to the agent guessing rather than diagnosing.
+
+Improvement 7: Session History Summarisation. What it is: instead of returning the raw message list from run_agent, _summarise_session makes a final compact LLM call that condenses the full exchange into 3 to 5 bullet points capturing what tasks were done, key findings, and important state like installed tools, created files, or discovered values. This summary is returned as a single assistant message and passed as prior context into the next task. Why it matters: previously session_history accumulated raw messages indefinitely. By task 5 the prior context could be thousands of tokens, most of it irrelevant tool outputs that had already been compressed. The summary keeps session context to under 200 tokens regardless of how many tasks have run.
+
+
+v5.0 - pexpect Interactive Shell and Collaborative Canvas
+
+The core execution backend was replaced from subprocess.Popen with pipes to pexpect backed by a pty (pseudoterminal). This is a full rewrite of command_runner.py. Two new tools were added: run_interactive_command and hand_off_to_user.
+
+Why the switch to pexpect and pty: programs that detect whether their stdout is a pipe (like sudo, ssh, many installers) behave differently in pipe mode versus terminal mode. A pty makes the child process believe it is connected to a real terminal, which means interactive prompts appear, password fields work, and color codes are rendered. The old subprocess.Popen approach could not handle these programs without workarounds. ANSI escape codes and bare carriage returns are stripped from all pty output using a regex before the content enters the LLM context.
+
+How InteractiveCommandRunner works: the session is still a single persistent bash shell whose state (env vars, cwd, shell functions) persists across all calls for the agent run lifetime. The PS1 marker trick is preserved but implemented differently using pexpect.expect instead of a queue-based threading approach. A UUID marker is appended after every command so that command completion and exit code are detected precisely. setecho(False) prevents the sent command from appearing in the captured output.
+
+New method run_interactive: accepts a command and a list of expect/respond pairs. Each expect value is a regex pattern; when matched, the corresponding respond text is sent. Multiple patterns can match in any order and any number of times within one command run. The loop exits when the bash prompt reappears (command finished) or on EOF/timeout. If respond is __ASK_USER__, the agent pauses and prompts the human at that moment using input(). Password-like prompts (matched by keywords in the output: password, passphrase, secret, token, pin) use getpass.getpass() to hide typed characters.
+
+New method hand_off_to_user: calls pexpect.interact() with escape_character set to Ctrl+] (ASCII 0x1D). This hands the live pty directly to the user's stdin/stdout so they can type commands and see output in real time as if in a normal terminal. When they press Ctrl+], interact() returns and the agent re-establishes the PS1 marker prompt before continuing. This is the collaborative canvas mode: human and agent share one live session. The user can fix things, run manual steps, enter credentials, or inspect state, and the agent picks up exactly where the human left off with the same session state.
+
+New tool run_interactive_command: the LLM calls this instead of run_command when the target program inherently requires mid-execution prompts. The tool schema documents that brew, pip, apt-get, and npm should still use run_command with -y flags. run_interactive_command is for SSH first connections, sudo with password, custom installers, and similar programs. The exit code from the actual program is captured via a marker appended after the interactive command finishes, giving accurate exit_code values for healing decisions.
+
+New tool hand_off_to_user: the LLM calls this when it determines that a task requires human judgment, credentials it cannot handle inline, or manual steps outside its capability. The tool takes a reason string. In agent.py this tool bypasses the run/skip permission prompt (the user is already taking control so asking again would be redundant). The failure counter is reset after the user returns control.
+
+Changes to agent.py: needs_permission now includes run_interactive_command alongside run_command and write_file. The failure healing check now fires for both run_command and run_interactive_command. hand_off_to_user resets the consecutive_failures counter. Exit code -1 (timeout sentinel) is excluded from healing to avoid spurious error injection.
+
+Changes to flows.txt RULES: two new rules added specifying when to use run_interactive_command (only when -y flags cannot bypass prompts) and when to use hand_off_to_user (human judgment or manual credentials needed).
+
+New dependency: pexpect 4.9.0 (plus its dependency ptyprocess 0.7.0). Added to requirements.txt.

@@ -1,0 +1,36 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Environment — never commit real keys
+.env
+.env.local
+.env.*.local
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Network captures — can be large and contain private traffic
+*.pcap
+*.pcapng
+*.cap
+
+# Archives and large binaries
+*.tar.xz
+*.tar.gz
+*.zip
+*.xz
+*.dmg
+
+# Agent runtime artifacts
+/tmp/capture.pcap
+
+# IDE
+.vscode/
+.idea/
