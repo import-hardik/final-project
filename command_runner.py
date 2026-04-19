@@ -1,7 +1,21 @@
 import pexpect
 import re
+import time
 import uuid
 import getpass
+
+# Patterns whose lines are noisy/repetitive during live streaming.
+# Matching lines are suppressed individually; a rolling summary is printed instead.
+_NOISE_RE = re.compile(
+    r'CONN \(\d+\.\d+s\) TCP '              # nmap TCP connect scan probes
+    r'|Initiating (SYN|Connect|Ping) Scan'  # nmap scan phase announcements
+    r'|^\s*SF[:-]'                          # nmap service fingerprint dump lines
+    r'|^={10}'                              # nmap fingerprint section separators
+)
+
+
+def _should_suppress(line: str) -> bool:
+    return bool(_NOISE_RE.search(line))
 
 # Unique bash prompt marker — reliable command completion detection
 BASH_PROMPT = "AGENTPROMPT> "
@@ -57,47 +71,148 @@ class InteractiveCommandRunner:
         self.child.expect(re.escape(BASH_PROMPT), timeout=10)
         self.is_running = True
 
-    def run(self, command: str, timeout: float = 120) -> dict:
-        """
-        Summary: Sends a non-interactive command into the persistent shell.
-        Appends a UUID marker echo after the command so that command completion
-        and exit code are detected precisely without relying on prompt timing.
-        ANSI codes and carriage returns are stripped from the captured output.
-        In:
-          - command (str): Raw shell command to execute.
-          - timeout (float): Seconds before aborting if no marker appears.
-        Out: Dict with 'stdout' (str), 'stderr' (str, always empty — pty merges
-             stderr into stdout), and 'exit_code' (int, -1 on timeout/EOF).
-        """
+    def run(self, command: str, timeout: float = 120, on_health_check=None) -> dict:
+        """Runs a command in the persistent shell, streaming output live.
+        on_health_check(elapsed, timeout, remaining, recent_output) is called every
+        5 s and should return {"action":"continue"|"kill"|"extend","seconds":N}."""
         if not self.child or not self.is_running:
             raise RuntimeError("Session not active. Call create_session() first.")
 
         marker = f"AGENTEND{uuid.uuid4().hex[:8]}"
-        # Send command, then immediately echo marker with exit code on next line
+        marker_re = re.compile(re.escape(marker) + r':(-?\d+)')
         self.child.sendline(f'{command}\necho "{marker}:$?"')
 
-        idx = self.child.expect(
-            [re.escape(marker) + r':(-?\d+)', pexpect.TIMEOUT, pexpect.EOF],
-            timeout=timeout
-        )
+        start_time  = time.time()
+        deadline    = start_time + timeout
+        raw_buffer  = ""
+        printed_count = 0
+        exit_code   = -1
+        first_output = True
+        countdown_on = False
+        last_countdown_tick   = 0.0
+        last_health_check     = start_time
+        # Scale check interval to timeout: short commands check often, long ones less so.
+        # timeout ≤30s → 5s, timeout ≤120s → 10s, timeout ≤300s → 20s, >300s → 30s
+        health_check_interval = 5.0 if timeout <= 30 else 10.0 if timeout <= 120 else 20.0 if timeout <= 300 else 30.0
+        timed_lines: list     = []   # (float_ts, str_line) for health-check window
+        suppressed_count      = 0    # rolling count of noise lines suppressed
 
-        stdout = _clean_output(self.child.before or "").strip()
-        exit_code = -1
+        def _fmt_remaining(secs: float) -> str:
+            s = max(0, int(secs))
+            return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
 
-        if idx == 0:
+        def _show_countdown(secs: float) -> None:
+            nonlocal countdown_on
+            print(f"\r  \033[33m⏱  {_fmt_remaining(secs)} remaining\033[0m   ", end="", flush=True)
+            countdown_on = True
+
+        def _clear_countdown() -> None:
+            nonlocal countdown_on
+            if countdown_on:
+                print("\r" + " " * 32 + "\r", end="", flush=True)
+                countdown_on = False
+
+        while True:
+            now = time.time()
+            remaining = deadline - now
+            if remaining <= 0:
+                _clear_countdown()
+                break
+
             try:
-                exit_code = int(self.child.match.group(1))
-            except (AttributeError, ValueError):
-                pass
-            # Consume the trailing prompt so it does not bleed into the next call
-            try:
-                self.child.expect(re.escape(BASH_PROMPT), timeout=5)
+                chunk = self.child.read_nonblocking(size=4096, timeout=min(0.3, remaining))
+                raw_buffer += chunk
             except pexpect.TIMEOUT:
-                pass
-        elif idx == 2:
-            self.is_running = False
+                now = time.time()
+                # Countdown tick
+                if now - last_countdown_tick >= 1.0:
+                    _show_countdown(deadline - now)
+                    last_countdown_tick = now
+                # Health-check tick
+                if on_health_check and (now - last_health_check) >= health_check_interval:
+                    two_ago = now - 2.0
+                    recent_lines = [l for ts, l in timed_lines if ts >= two_ago]
+                    if recent_lines:
+                        recent_str = "\n".join(recent_lines)
+                    elif timed_lines:
+                        # Command went quiet — show last 10 lines so LLM can detect completion
+                        last_lines = [l for _, l in timed_lines[-10:]]
+                        recent_str = "(no new output — last lines seen:)\n" + "\n".join(last_lines)
+                    else:
+                        recent_str = "(no output yet)"
+                    _clear_countdown()
+                    decision = on_health_check(
+                        elapsed=now - start_time,
+                        timeout=timeout,
+                        remaining=deadline - now,
+                        recent_output=recent_str,
+                    )
+                    action = decision.get("action", "continue")
+                    if action == "kill":
+                        self.child.sendintr()
+                        time.sleep(0.5)
+                        return {"stdout": _clean_output(raw_buffer).strip(), "stderr": "", "exit_code": -1}
+                    elif action == "complete":
+                        # Command finished — return buffered output immediately, no signal needed
+                        return {"stdout": _clean_output(raw_buffer).strip(), "stderr": "", "exit_code": 0}
+                    elif action == "extend":
+                        extra = float(decision.get("seconds", 60))
+                        deadline += extra
+                        timeout  += extra
+                    last_health_check = time.time()
+                    _show_countdown(deadline - time.time())
+                    last_countdown_tick = time.time()
+                continue
+            except pexpect.EOF:
+                self.is_running = False
+                _clear_countdown()
+                break
 
-        return {"stdout": stdout, "stderr": "", "exit_code": exit_code}
+            # New data — stream new complete lines
+            m = marker_re.search(raw_buffer)
+            pre_marker = raw_buffer[:m.start()] if m else raw_buffer
+            lines = _clean_output(pre_marker).splitlines()
+            limit = len(lines) if (pre_marker.endswith('\n') or m) else max(0, len(lines) - 1)
+            new_lines = lines[printed_count:limit]
+            if new_lines:
+                ts = time.time()
+                for line in new_lines:
+                    timed_lines.append((ts, line))
+                _clear_countdown()
+                if first_output:
+                    print()
+                    first_output = False
+                for line in new_lines:
+                    if not line.strip():
+                        continue
+                    if _should_suppress(line):
+                        suppressed_count += 1
+                        print(f"\r  \033[2m[{suppressed_count} noisy lines suppressed...]\033[0m   ", end="", flush=True)
+                    else:
+                        if suppressed_count:
+                            print(f"\n  \033[2m[{suppressed_count} noisy lines suppressed]\033[0m", flush=True)
+                            suppressed_count = 0
+                        print(f"  \033[2m{line}\033[0m", flush=True)
+                printed_count += len(new_lines)
+                _show_countdown(deadline - time.time())
+                last_countdown_tick = time.time()
+
+            if m:
+                _clear_countdown()
+                if suppressed_count:
+                    print(f"\n  \033[2m[{suppressed_count} noisy lines suppressed]\033[0m", flush=True)
+                    suppressed_count = 0
+                try:
+                    exit_code = int(m.group(1))
+                except (AttributeError, ValueError):
+                    pass
+                try:
+                    self.child.expect(re.escape(BASH_PROMPT), timeout=5)
+                except pexpect.TIMEOUT:
+                    pass
+                return {"stdout": _clean_output(pre_marker).strip(), "stderr": "", "exit_code": exit_code}
+
+        return {"stdout": _clean_output(raw_buffer).strip(), "stderr": "", "exit_code": exit_code}
 
     def run_interactive(self, command: str, steps: list, timeout: float = 60) -> dict:
         """

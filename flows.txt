@@ -1,5 +1,8 @@
 RULES (always apply):
+- Before doing anything, check scripts/index.txt (read_file) — a reusable script may already exist for this task. If found, run it instead of starting from scratch.
+- For tasks that take > 30s or require structured output, create a Python script with create_script (outputs JSON) rather than a raw shell command.
 - Prefer built-in CLI tools first. Only install if no built-in alternative exists.
+- Before installing ANY tool, exhaust built-ins in this order: curl (HTTP/HTTPS/FTP/SFTP/SMTP) → python3 -c or python3 script (urllib, socket, smtplib, ftplib) → nc/netcat (raw TCP/UDP) → ssh/scp (remote files). Only use brew/apt as a last resort after all built-ins fail.
 - Before installing: run `which <tool>` to confirm it is missing.
 - Install minimal only: brew install <tool> on macOS, apt-get install -y <tool> on Linux.
 - Prefer read/inspect over write/delete. Only modify when the task requires it.
@@ -11,9 +14,9 @@ RULES (always apply):
 FLOW: identify a device or find which IP belongs to which device on the network
 - Step 1: run `arp -a` to get all known IPs and their MAC addresses. Skip entries marked (incomplete) or ff:ff:ff:ff:ff:ff. Only work with MACs that were actually returned in this output — never invent or guess MAC addresses.
 - Step 2: modern iPhones use MAC randomization. A MAC is locally administered (randomized) if the result of (first_octet_hex & 0x02) is non-zero. For example b2 in hex is 10110010 — bit 1 from the right is 1, so it is randomized and OUI lookup will not work. Do not waste steps doing OUI lookup on randomized MACs.
-- Step 3: instead use mDNS discovery which works regardless of MAC randomization. Run this command to find Apple mobile devices on the network: dns-sd -B _rdlink._tcp local. This command does not exit on its own — run it with a timeout: `timeout 5 dns-sd -B _rdlink._tcp local 2>&1 || true`. The output will list hostnames like "iPhone" or the device name with their IP addresses.
-- Step 4: if mDNS returns a device name, cross-reference the hostname with the ARP table to get its IP. Call final_answer with the result.
-- Step 5: if mDNS returns nothing, run `timeout 5 dns-sd -B _apple-mobiles._tcp local 2>&1 || true` as a second attempt.
+- Step 3: for each IP in the ARP table, run `host <ip> 2>/dev/null || nslookup <ip> 2>/dev/null` to resolve a hostname. This works for all device types regardless of MAC randomization.
+- Step 4: if hostname resolution returns a useful name (e.g. "iPhone", "MacBook"), cross-reference with the ARP table entry. Call final_answer with the result.
+- Step 5: if hostname resolution returns nothing, run `ping -c 1 -W 1 <ip> 2>/dev/null` and check if the host responds. Report what is known (IP, MAC, alive/not) even if the device name is unknown.
 - Do not run ifconfig unless you need to identify which IP belongs to the machine running this agent.
 - Never look up a MAC address that was not present in the arp -a output.
 
@@ -24,6 +27,81 @@ FLOW: install software or a package
 - Step 4: If it fails, mark as failed with new_steps that replace remaining plan with revised approach. Analyze the exact error before choosing the next method. Do not guess.
 - Step 5: For source builds: first check what build system the project uses. Look for CMakeLists.txt (use cmake), configure.ac or Makefile.am (use autogen.sh then ./configure), plain Makefile (use make directly). Never run ./configure unless the file exists.
 - Step 6: If ALL methods fail, call final_answer explaining exactly what was tried and what each error was. Never silently give up.
+
+FLOW: network audit, find all devices, scan open ports, identify running services, write security report
+- This is a multi-phase task. Complete all phases in order before writing the report.
+
+PHASE 1 — Discover devices (one run_command call):
+  arp -a 2>/dev/null | grep -v incomplete | grep -v 'ff:ff:ff:ff'
+  Extract every unique IP from the output. Skip broadcast and your own machine IP.
+  Find your own IP in one line: ifconfig 2>/dev/null | awk '/inet /{print $2}' | grep -v 127 | head -1
+
+PHASE 2 — Resolve hostnames for all IPs (one batched run_command):
+  for ip in <IP1> <IP2> ...; do printf "%s\t%s\n" "$ip" "$(host $ip 2>/dev/null | grep 'domain name' | awk '{print $NF}' | sed 's/\.$//' || echo unknown)"; done
+  Collect hostname results. "unknown" is fine — record it as-is.
+
+PHASE 3 — Port scan every device (one batched nmap run_command, NOT one per device):
+  Strategy: batch all IPs into a single nmap call. Use --top-ports 100 (common ports only).
+  NEVER use -p- (full 65535-port scan) — it takes hours on a subnet and is forbidden here.
+  First try passwordless sudo: sudo -n /opt/homebrew/bin/nmap -sS -sV -T4 --open --top-ports 100 --host-timeout 30s <IP1> <IP2> ... 2>&1
+  - If that exits 0 → done. Use timeout = 60 × number_of_devices (minimum 120s).
+  - If sudo fails (output contains "password is required" or exit code non-zero):
+      Use run_interactive_command with command="sudo /opt/homebrew/bin/nmap -sS -sV -T4 --open --top-ports 100 --host-timeout 30s <IPs>" steps=[{expect:"Password:", respond:"__ASK_USER__"}]
+  - If nmap not found at /opt/homebrew/bin/nmap, run `which nmap` first then use that path.
+  Parse nmap output: for each host block starting with "Nmap scan report for", collect IP and all open port lines (port/proto  state  service  version).
+
+PHASE 4 — Write report.txt (write_file):
+  Write a complete security audit report to "report.txt" using write_file.
+  Required sections:
+  ============================================================
+  LOCAL NETWORK SECURITY AUDIT REPORT
+  Date: <current date/time>
+  ============================================================
+  NETWORK OVERVIEW
+  - Gateway / Router IP: <ip>
+  - Your machine IP: <ip>
+  - Total devices found: <N>
+  - Subnet: <detected from ARP>
+
+  DEVICE INVENTORY
+  IP Address      | MAC Address       | Hostname          | Open Ports
+  ----------------+-------------------+-------------------+-----------
+  <row per device>
+
+  PER-DEVICE FINDINGS
+  [Device: <IP> — <hostname>]
+  Open ports and services:
+    <port>/tcp   <service>   <version>
+  Risk Level: LOW / MEDIUM / HIGH
+  Reason: <one line>
+
+  RISK SUMMARY
+  - List all HIGH and MEDIUM risk findings across all devices
+  - Note any devices with NO open ports (may be firewalled or offline)
+
+  RECOMMENDATIONS
+  - Actionable items based on findings
+
+  Audit completed: <timestamp>
+  ============================================================
+
+  Risk level rules:
+    HIGH   — any of: telnet(23), ftp(21), rsh(514), rlogin(513), tftp(69) open
+    MEDIUM — any of: http(80), smb(445/139), rdp(3389), vnc(5900), x11(6000) open
+    LOW    — only ssh(22), https(443), or no ports open
+
+- Do NOT call final_answer until write_file for report.txt has succeeded.
+- After writing the report, call final_answer with a brief summary of devices found and risks identified.
+
+FLOW: port scan, nmap, open ports, single host scan
+- Always use sudo for nmap SYN scans (-sS). Without root, nmap falls back to TCP connect scan which is far slower.
+- Always add -T4 (aggressive timing) and --open (show only open ports) to reduce scan time.
+- Default to --top-ports 100 unless the user explicitly asks for a full port scan.
+- NEVER use -p- (all ports) on a subnet or multiple hosts — only on a single host when the user explicitly requests it.
+- Recommended command for a common-ports scan: `sudo /opt/homebrew/bin/nmap -sS -sV -T4 --open --top-ports 100 <ip>` with timeout:120.
+- Full scan on a single host (only if explicitly requested): `sudo /opt/homebrew/bin/nmap -sS -T4 --open -p- <ip>` with timeout:300.
+- If sudo is needed, use run_interactive_command with expect:"Password:" respond:"__ASK_USER__".
+- Never run nmap without a timeout parameter in run_command.
 
 FLOW: network analysis, capture packets, tshark, traffic, dns, http, monitor
 - Step 1: check if tshark is installed using `which tshark`. If not, install with `brew install wireshark` on macOS.

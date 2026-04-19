@@ -1,10 +1,14 @@
-from agent import run_agent
+from dotenv import load_dotenv
+from agent import run_agent, MODEL, _LLM_PROVIDER
+
+load_dotenv()
 
 
 def main():
+    provider_label = f"Gemini ({MODEL})" if _LLM_PROVIDER == "gemini" else f"OpenAI ({MODEL})"
     print("=" * 60)
     print("  Autonomous ReAct Agent")
-    print("  Powered by GPT-4o-mini | ReAct Framework")
+    print(f"  Powered by {provider_label} | ReAct Framework")
     print("=" * 60)
     print("  Type your task and press Enter.")
     print("  Type 'exit' or 'quit' to stop.")

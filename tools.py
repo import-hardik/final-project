@@ -1,5 +1,9 @@
 import os
+import re
 from command_runner import InteractiveCommandRunner
+
+SCRIPTS_DIR = os.path.join(os.path.dirname(__file__), "scripts")
+SCRIPTS_INDEX = os.path.join(SCRIPTS_DIR, "index.txt")
 
 # Single persistent pty shell session shared across the whole agent run
 _runner = InteractiveCommandRunner()
@@ -138,7 +142,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "number", "description": "Seconds before abort. Default 30."}
+                    "timeout": {"type": "number", "description": "REQUIRED. Seconds before abort. Estimate realistic run time and multiply by 1.5. Examples: ls/echo → 5, host/ping → 10, curl → 20, nmap top-ports → 60, nmap -p- → 300, brew install → 180."}
                 },
                 "required": ["command"]
             }
@@ -242,6 +246,41 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "create_script",
+            "description": (
+                "Create a reusable Python script in the scripts/ folder and register it in scripts/index.txt. "
+                "Use this instead of run_command when: (1) the task takes > 30s, "
+                "(2) output needs structured parsing by the LLM, or (3) the task may be repeated. "
+                "Scripts MUST print JSON to stdout so the LLM can reason about the output. "
+                "Use argparse for parameters. Always run the script immediately after creating it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Filename without .py (e.g. network_scan, port_audit)"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "What this script does (1-2 sentences)"
+                    },
+                    "usage": {
+                        "type": "string",
+                        "description": "How to run it with all parameters, e.g. 'python3 scripts/network_scan.py --subnet 192.168.1.0/24'"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full Python script. Must use argparse and print JSON to stdout."
+                    }
+                },
+                "required": ["name", "description", "usage", "content"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "hand_off_to_user",
             "description": (
                 "Pause the agent and give the human direct terminal access to the same "
@@ -278,9 +317,9 @@ TOOL_SCHEMAS = [
 # regardless of how verbose the command output is.
 # ---------------------------------------------------------------------------
 
-MAX_LINES  = 60   # lines above this trigger head+tail truncation
-HEAD_LINES = 20   # lines to keep from the top
-TAIL_LINES = 20   # lines to keep from the bottom
+MAX_LINES  = 120  # lines above this trigger head+tail truncation
+HEAD_LINES = 40   # lines to keep from the top
+TAIL_LINES = 40   # lines to keep from the bottom
 
 
 def _compress_output(text: str) -> str:
@@ -323,7 +362,7 @@ def _compress_output(text: str) -> str:
 # Tool executor
 # ---------------------------------------------------------------------------
 
-def execute_tool(name: str, args: dict) -> dict:
+def execute_tool(name: str, args: dict, health_check_fn=None) -> dict:
     if name == "create_todo":
         steps = args.get("steps", [])
         todo.create(steps)
@@ -338,7 +377,7 @@ def execute_tool(name: str, args: dict) -> dict:
 
     elif name == "run_command":
         runner = get_runner()
-        result = runner.run(args["command"], timeout=args.get("timeout", 120))
+        result = runner.run(args["command"], timeout=args.get("timeout", 120), on_health_check=health_check_fn)
         result["stdout"] = _compress_output(result.get("stdout", ""))
         result["stderr"] = _compress_output(result.get("stderr", ""))
         return result
@@ -362,6 +401,42 @@ def execute_tool(name: str, args: dict) -> dict:
         with open(abs_path, "r", encoding="utf-8") as f:
             content = f.read()
         return {"content": content, "path": abs_path}
+
+    elif name == "create_script":
+        script_name = args["name"].removesuffix(".py")
+        description = args["description"]
+        usage       = args["usage"]
+        content     = args["content"]
+
+        os.makedirs(SCRIPTS_DIR, exist_ok=True)
+        script_path = os.path.join(SCRIPTS_DIR, f"{script_name}.py")
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        # Update index.txt — replace existing entry or append
+        existing = ""
+        if os.path.exists(SCRIPTS_INDEX):
+            with open(SCRIPTS_INDEX, "r", encoding="utf-8") as f:
+                existing = f.read()
+
+        entry    = f"[{script_name}.py]\nDescription: {description}\nUsage: {usage}"
+        marker   = f"[{script_name}.py]"
+        if marker in existing:
+            existing = re.sub(
+                rf'\[{re.escape(script_name)}\.py\].*?(?=\n\[|\Z)',
+                entry, existing, flags=re.DOTALL
+            )
+        else:
+            existing = existing.rstrip("\n") + ("\n\n" if existing else "") + entry
+
+        with open(SCRIPTS_INDEX, "w", encoding="utf-8") as f:
+            f.write(existing.strip() + "\n")
+
+        return {
+            "status": "created",
+            "path": script_path,
+            "next_step": f"Run it now: python3 {script_path}"
+        }
 
     elif name == "final_answer":
         return {"answer": args["answer"]}
