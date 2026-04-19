@@ -1,10 +1,15 @@
+import os
+from dotenv import load_dotenv
 from agent import run_agent
+
+load_dotenv()
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 
 
 def main():
     print("=" * 60)
     print("  Autonomous ReAct Agent")
-    print("  Powered by GPT-4o-mini | ReAct Framework")
+    print(f"  Powered by {MODEL_NAME} | ReAct Framework")
     print("=" * 60)
     print("  Type your task and press Enter.")
     print("  Type 'exit' or 'quit' to stop.")
