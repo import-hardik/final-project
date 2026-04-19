@@ -2,6 +2,8 @@ import pexpect
 import re
 import uuid
 import getpass
+import threading
+import time
 
 # Unique bash prompt marker — reliable command completion detection
 BASH_PROMPT = "AGENTPROMPT> "
@@ -38,6 +40,7 @@ class InteractiveCommandRunner:
         """
         self.child = None
         self.is_running = False
+        self._run_lock = threading.Lock()
 
     def create_session(self, shell: str = "/bin/bash"):
         """
@@ -72,32 +75,100 @@ class InteractiveCommandRunner:
         if not self.child or not self.is_running:
             raise RuntimeError("Session not active. Call create_session() first.")
 
-        marker = f"AGENTEND{uuid.uuid4().hex[:8]}"
-        # Send command, then immediately echo marker with exit code on next line
-        self.child.sendline(f'{command}\necho "{marker}:$?"')
+        with self._run_lock:
+            marker = f"AGENTEND{uuid.uuid4().hex[:8]}"
+            # Send command, then immediately echo marker with exit code on next line
+            self.child.sendline(f'{command}\necho "{marker}:$?"')
 
-        idx = self.child.expect(
-            [re.escape(marker) + r':(-?\d+)', pexpect.TIMEOUT, pexpect.EOF],
-            timeout=timeout
-        )
+            idx = self.child.expect(
+                [re.escape(marker) + r':(-?\d+)', pexpect.TIMEOUT, pexpect.EOF],
+                timeout=timeout
+            )
 
-        stdout = _clean_output(self.child.before or "").strip()
-        exit_code = -1
+            stdout = _clean_output(self.child.before or "").strip()
+            exit_code = -1
 
-        if idx == 0:
-            try:
-                exit_code = int(self.child.match.group(1))
-            except (AttributeError, ValueError):
-                pass
-            # Consume the trailing prompt so it does not bleed into the next call
-            try:
-                self.child.expect(re.escape(BASH_PROMPT), timeout=5)
-            except pexpect.TIMEOUT:
-                pass
-        elif idx == 2:
-            self.is_running = False
+            if idx == 0:
+                try:
+                    exit_code = int(self.child.match.group(1))
+                except (AttributeError, ValueError):
+                    pass
+                # Consume the trailing prompt so it does not bleed into the next call
+                try:
+                    self.child.expect(re.escape(BASH_PROMPT), timeout=5)
+                except pexpect.TIMEOUT:
+                    pass
+            elif idx == 2:
+                self.is_running = False
 
-        return {"stdout": stdout, "stderr": "", "exit_code": exit_code}
+            return {"stdout": stdout, "stderr": "", "exit_code": exit_code}
+
+    def run_stream(
+        self,
+        command: str,
+        on_chunk,
+        timeout: float = 120,
+        poll_interval: float = 0.25
+    ) -> dict:
+        """
+        Summary: Executes a non-interactive command and streams output chunks in
+        real time via callback while still returning final stdout/exit_code.
+        In:
+          - command (str): Raw shell command.
+          - on_chunk (callable): Function called with each cleaned output chunk.
+          - timeout (float): Max wall-clock seconds for command completion.
+          - poll_interval (float): Incremental expect timeout used for streaming.
+        Out: Dict with 'stdout', 'stderr' (pty-merged), and 'exit_code'.
+        """
+        if not self.child or not self.is_running:
+            raise RuntimeError("Session not active. Call create_session() first.")
+
+        with self._run_lock:
+            marker = f"AGENTEND{uuid.uuid4().hex[:8]}"
+            marker_pattern = re.escape(marker) + r':(-?\d+)'
+            deadline = None if timeout is None else (time.monotonic() + timeout)
+
+            chunks = []
+            exit_code = -1
+
+            self.child.sendline(f'{command}\necho "{marker}:$?"')
+
+            while True:
+                if deadline is None:
+                    this_timeout = poll_interval
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    this_timeout = min(poll_interval, remaining)
+
+                idx = self.child.expect(
+                    [marker_pattern, pexpect.TIMEOUT, pexpect.EOF],
+                    timeout=this_timeout
+                )
+
+                chunk = _clean_output(self.child.before or "")
+                if chunk:
+                    chunks.append(chunk)
+                    if on_chunk:
+                        on_chunk(chunk + "\n")
+
+                if idx == 0:
+                    try:
+                        exit_code = int(self.child.match.group(1))
+                    except (AttributeError, ValueError):
+                        pass
+                    try:
+                        self.child.expect(re.escape(BASH_PROMPT), timeout=5)
+                    except pexpect.TIMEOUT:
+                        pass
+                    break
+
+                if idx == 2:
+                    self.is_running = False
+                    break
+
+            return {"stdout": "\n".join(chunks).strip(), "stderr": "", "exit_code": exit_code}
 
     def run_interactive(self, command: str, steps: list, timeout: float = 60) -> dict:
         """
@@ -118,65 +189,66 @@ class InteractiveCommandRunner:
         if not self.child or not self.is_running:
             raise RuntimeError("Session not active. Call create_session() first.")
 
-        marker = f"AGENTEND{uuid.uuid4().hex[:8]}"
-        # Wrap with marker so we capture the true exit code after interaction ends
-        self.child.sendline(f'{command}; _exit=$?; echo "{marker}:$_exit"')
+        with self._run_lock:
+            marker = f"AGENTEND{uuid.uuid4().hex[:8]}"
+            # Wrap with marker so we capture the true exit code after interaction ends
+            self.child.sendline(f'{command}; _exit=$?; echo "{marker}:$_exit"')
 
-        output_chunks = []
-        # Build pattern list: all step patterns + end marker + timeout/EOF sentinels
-        patterns = [step["expect"] for step in steps]
-        patterns.append(re.escape(marker) + r':(-?\d+)')
-        patterns.append(pexpect.TIMEOUT)
-        patterns.append(pexpect.EOF)
+            output_chunks = []
+            # Build pattern list: all step patterns + end marker + timeout/EOF sentinels
+            patterns = [step["expect"] for step in steps]
+            patterns.append(re.escape(marker) + r':(-?\d+)')
+            patterns.append(pexpect.TIMEOUT)
+            patterns.append(pexpect.EOF)
 
-        marker_idx = len(steps)
-        exit_code = 0
+            marker_idx = len(steps)
+            exit_code = 0
 
-        while True:
-            idx = self.child.expect(patterns, timeout=timeout)
-            output_chunks.append(_clean_output(self.child.before or ""))
+            while True:
+                idx = self.child.expect(patterns, timeout=timeout)
+                output_chunks.append(_clean_output(self.child.before or ""))
 
-            if idx < len(steps):
-                # A step pattern matched — send the corresponding response
-                step = steps[idx]
-                output_chunks.append(_clean_output(str(self.child.after or "")))
-                response = step.get("respond", "")
+                if idx < len(steps):
+                    # A step pattern matched — send the corresponding response
+                    step = steps[idx]
+                    output_chunks.append(_clean_output(str(self.child.after or "")))
+                    response = step.get("respond", "")
 
-                if response == "__ASK_USER__":
-                    matched_text = (self.child.after or "").strip()
-                    print(f"\n  [Program needs input — matched: {matched_text}]")
-                    is_sensitive = any(
-                        w in matched_text.lower()
-                        for w in ["password", "passphrase", "secret", "token", "pin"]
-                    )
-                    if is_sensitive:
-                        response = getpass.getpass("  Your input (hidden) > ")
-                    else:
-                        response = input("  Your input > ").strip()
+                    if response == "__ASK_USER__":
+                        matched_text = (self.child.after or "").strip()
+                        print(f"\n  [Program needs input — matched: {matched_text}]")
+                        is_sensitive = any(
+                            w in matched_text.lower()
+                            for w in ["password", "passphrase", "secret", "token", "pin"]
+                        )
+                        if is_sensitive:
+                            response = getpass.getpass("  Your input (hidden) > ")
+                        else:
+                            response = input("  Your input > ").strip()
 
-                self.child.sendline(response)
+                    self.child.sendline(response)
 
-            elif idx == marker_idx:
-                # End marker found — command has finished
-                try:
-                    exit_code = int(self.child.match.group(1))
-                except (AttributeError, ValueError):
-                    pass
-                try:
-                    self.child.expect(re.escape(BASH_PROMPT), timeout=5)
-                except pexpect.TIMEOUT:
-                    pass
-                break
+                elif idx == marker_idx:
+                    # End marker found — command has finished
+                    try:
+                        exit_code = int(self.child.match.group(1))
+                    except (AttributeError, ValueError):
+                        pass
+                    try:
+                        self.child.expect(re.escape(BASH_PROMPT), timeout=5)
+                    except pexpect.TIMEOUT:
+                        pass
+                    break
 
-            else:
-                # Timeout or EOF — break and return what we have
-                break
+                else:
+                    # Timeout or EOF — break and return what we have
+                    break
 
-        return {
-            "stdout": "".join(output_chunks).strip(),
-            "stderr": "",
-            "exit_code": exit_code
-        }
+            return {
+                "stdout": "".join(output_chunks).strip(),
+                "stderr": "",
+                "exit_code": exit_code
+            }
 
     def hand_off_to_user(self):
         """

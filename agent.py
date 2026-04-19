@@ -9,9 +9,20 @@ from tools import TOOL_SCHEMAS, execute_tool, teardown, todo
 
 load_dotenv()
 
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_BASE_URL = os.getenv(
+    "GEMINI_BASE_URL",
+    "https://generativelanguage.googleapis.com/v1beta/openai/"
+).strip()
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
 
-MODEL = "gpt-4o-mini"
+if not GEMINI_API_KEY:
+    raise RuntimeError(
+        "GEMINI_API_KEY is missing. Set it in .env or your environment before running the agent."
+    )
+
+client = OpenAI(api_key=GEMINI_API_KEY, base_url=GEMINI_BASE_URL)
+
 MAX_ITERATIONS        = 20
 CHECKPOINT_EVERY      = 5
 MAX_CONSEC_FAILURES   = 3
@@ -230,6 +241,37 @@ def _compress_history(messages: list) -> list:
     return compressed
 
 
+def _create_streaming_completion(messages: list):
+    """
+    Start a streaming completion with small compatibility fallbacks for
+    Gemini's OpenAI-compatible API behavior differences.
+    """
+    variants = [
+        {"tool_choice": "required", "stream_options": {"include_usage": True}},
+        {"tool_choice": "required"},
+        {"tool_choice": "auto"}
+    ]
+
+    last_error = None
+    for variant in variants:
+        try:
+            return client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=TOOL_SCHEMAS,
+                stream=True,
+                **variant
+            )
+        except Exception as exc:
+            last_error = exc
+            message = str(exc).lower()
+            # Auth/quota errors are terminal and should not be retried blindly.
+            if any(token in message for token in ["api key", "unauthorized", "permission", "quota", "429"]):
+                raise
+
+    raise last_error if last_error else RuntimeError("Failed to start streaming completion.")
+
+
 # ---------------------------------------------------------------------------
 # Improvement 5: Planning phase
 # Before the ReAct loop starts, a single non-streaming LLM call generates
@@ -328,12 +370,14 @@ def _final_review(goal: str, messages: list, task_answer: str, tool_call_log: li
     response = client.chat.completions.create(model=MODEL, messages=review_messages)
     content = response.choices[0].message.content.strip()
     usage = response.usage
+    prompt_tokens = usage.prompt_tokens if usage else 0
+    completion_tokens = usage.completion_tokens if usage else 0
     fulfilled = "UNKNOWN"
     for line in content.splitlines():
         if line.strip().startswith("FULFILLED:"):
             fulfilled = line.replace("FULFILLED:", "").strip()
             break
-    return content, fulfilled, usage.prompt_tokens, usage.completion_tokens
+    return content, fulfilled, prompt_tokens, completion_tokens
 
 
 # ---------------------------------------------------------------------------
@@ -387,14 +431,7 @@ def run_agent(goal: str, session_history: list = None) -> list:
             print(f"\n  Step {iteration} / {MAX_ITERATIONS}{failure_tag}")
             _print_divider()
 
-            stream = client.chat.completions.create(
-                model=MODEL,
-                messages=_compress_history(messages),
-                tools=TOOL_SCHEMAS,
-                tool_choice="required",
-                stream=True,
-                stream_options={"include_usage": True}
-            )
+            stream = _create_streaming_completion(_compress_history(messages))
 
             reasoning_text = ""
             tool_calls_accum = []
