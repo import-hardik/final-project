@@ -97,67 +97,81 @@ final-project/
 └── search_results.html   # Misc output artifact
 ```
 
-## Requirements
+## 🛠️ Requirements
 
-- Python 3.10+ (3.11 recommended)
-- A Bash-compatible shell available at `/bin/bash`
-- OpenAI API key (required for default configuration)
-- Optional Gemini API key (if using Gemini mode)
+Before you begin, ensure you have the following installed on your system:
 
-### Platform note
+- **Python 3.10 or higher** (Python 3.11 is recommended)
+- **A Bash-compatible shell** (available by default on Mac/Linux at `/bin/bash`)
+- **API Keys**: You will need an API key from either **OpenAI** or **Google Gemini** to power the AI engine.
 
-The command execution backend is PTY + `/bin/bash` based. On Windows, use one of:
+> **Windows Users Note:** Since the agent requires a persistent `/bin/bash` terminal, running directly in `cmd.exe` or `PowerShell` is not recommended. Please use **Windows Subsystem for Linux (WSL)** or Git Bash.
 
-- WSL (recommended)
-- Git Bash/MSYS environment with compatible shell path
+---
 
-Running directly in native `cmd.exe` without a Bash layer is not recommended for this project.
+## 🚀 Installation & Setup
 
-## Installation
+Follow these step-by-step instructions to get the project running locally:
 
-1. Clone the repository.
-2. Create and activate a virtual environment.
-3. Install dependencies.
-
+### 1. Clone the Repository
+Open your terminal and clone the project folder (or navigate to your extracted folder).
 ```bash
-python -m venv .venv
-# Linux/macOS
-source .venv/bin/activate
-# Windows PowerShell
-.venv\Scripts\Activate.ps1
-
-pip install -r requirements.txt
+cd final-project-main
 ```
 
-## Configuration
+### 2. Create a Virtual Environment
+It is best practice to isolate your Python dependencies.
+```bash
+# Create the virtual environment
+python3 -m venv .venv
 
-Copy `.env.example` to `.env` and set your credentials.
+# Activate it (Mac/Linux)
+source .venv/bin/activate
+
+# Activate it (Windows WSL / Git Bash)
+source .venv/Scripts/activate
+```
+
+### 3. Install Dependencies
+Once the virtual environment is activated, install all required packages:
+```bash
+pip install -r requirements.txt
+```
+*(This installs `openai`, `python-dotenv`, `inquirer`, and `pexpect`)*
+
+### 4. Configure Environment Variables
+The agent needs your API keys to function. 
+1. Copy the provided `.env.example` file and rename it to `.env`.
+2. Open the `.env` file and add your keys:
 
 ```env
-# Provider selection: openai (default) or gemini
-LLM=openai
+# Choose your AI model provider: 'openai' (default) or 'gemini'
+LLM=gemini
 
+# Add your chosen provider's API key
 OPENAI_API_KEY=your_openai_api_key_here
 GEMINI_API_KEY=your_gemini_api_key_here
 ```
 
-### Environment variables used by the code
+---
 
-- `LLM`: provider selector (`openai` or `gemini`)
-- `OPENAI_API_KEY`: required for OpenAI mode
-- `GEMINI_API_KEY`: required for Gemini mode
+## 💻 How to Run
 
-## How to Run
+To start the Autonomous Agent, simply run the main Python script from your terminal:
 
 ```bash
 python main.py
 ```
 
-You will see an interactive prompt:
-
-- Enter a natural-language task.
-- Type `reset` to clear session memory summaries.
-- Type `exit` or `quit` to stop.
+**Once it starts:**
+1. You will be greeted by the `Task >` prompt.
+2. Type in any natural language command. For example:
+   - *"Create a new folder called 'test_dir' and write a python script inside it that prints hello world."*
+   - *"List all the files in this directory and tell me which one is the largest."*
+3. The agent will begin reasoning, creating a plan, and automatically running the necessary terminal commands.
+4. **Commands:**
+   - Type `reset` to clear the agent's memory of past tasks.
+   - Type `exit` or `quit` to stop the program.
 
 ## How the Agent Works
 
@@ -248,5 +262,3 @@ Declared in `requirements.txt`:
 - `pexpect==4.9.0`
 
 ---
-
-
